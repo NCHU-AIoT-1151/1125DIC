@@ -1,0 +1,22 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# LaTeX build artifacts (keep .tex, .bib, and compiled .pdf deliverables)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+
+# Local MCP cache
+overleaf_cache/

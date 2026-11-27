@@ -1,0 +1,325 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{LabSteward: A Regulation-Grounded, Human-in-the-Loop AI Agent for Laboratory Asset Lifecycle Management and Procurement}
+
+\author{
+\IEEEauthorblockN{
+CHIU, KUAN-LIN\textsuperscript{*},
+PAN, ZHAO-BIN\textsuperscript{*},
+HUANG, YI-HAO\textsuperscript{*},
+CHANG, HAO-WEI\textsuperscript{*},
+and LIN, CHUN-WEI\textsuperscript{*}
+}
+\IEEEauthorblockA{
+\textsuperscript{*}Department of Computer Science and Engineering, National Chung Hsing University, Taichung, Taiwan
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Publicly funded research equipment in university laboratories is frequently underutilized, unregistered, or retained beyond its economic life, and recent national policies have begun to shift such equipment from individual ownership toward institution-wide sharing. Existing campus property systems, however, primarily support bookkeeping and cannot answer questions about current asset value or idle availability. Meanwhile, large language models (LLMs) used as end-to-end solvers incur measurable decision costs and exhibit low reliability in multi-step tool use, and shopping agents remain error-prone on multi-attribute filtering while lacking knowledge of public procurement regulations. This paper proposes \textbf{LabSteward}, an AI agent for laboratory asset management and procurement in which the LLM interprets requests, asks clarification questions, and coordinates tools, while deterministic components perform all calculations and compliance decisions. The architecture comprises eight layers, a management sub-agent for asset import, lending, residual valuation, and disposal, and a procurement sub-agent that enforces an inventory-first workflow before price comparison. LabSteward integrates an SQLite asset database with a lifecycle state machine, a dual-track residual value model combining statutory depreciation with second-hand market data, two-stage product entity matching, hybrid retrieval over regulation texts, and a configurable rule engine. All state-changing actions require human approval and are recorded in an append-only audit log. System requirements are specified using OpenSpec into verifiable requirements and scenarios. The evaluation plan uses approximately 50 annotated laboratory scenarios and compares LabSteward with a manual spreadsheet workflow, a tool-free LLM, and retrieval-only question answering in terms of task success, $\text{pass}^k$ reliability, regulation violation rate, valuation error, and task time. Note that LabSteward is currently at the proposal stage; all stated performance targets represent expected outcomes rather than measured experimental results.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AI agents, asset management, human-in-the-loop, large language models, procurement, residual value estimation, retrieval-augmented generation, tool calling.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+\subsection{Motivation}
+Underutilization of publicly funded research equipment is a persistent, cross-institutional problem. An investigation by Taiwan's Control Yuan into National Science Council (NSC)-subsidized precious instruments (2007--2011, averaging roughly NT\$220M annually for 13 high-value instruments) revealed low utilization across eight national universities, with several core facilities serving fewer than 100 requests per year and lacking post-grant exit or sustainment mechanisms~\cite{ref2_controlyuan}. More than a decade later, the same challenge remains central to research policy. In May 2026, South Korea's Ministry of Science and ICT and Ministry of Education introduced an open-infrastructure reform noting that 93,480 research equipment items were registered in the national ZEUS platform, of which 22,335 (approximately 24\%) were held by universities---citing a 1.8B KRW semiconductor analyzer left idle for years due to missing maintenance funds---and mandating a shift from individual laboratory ownership toward campus-wide sharing~\cite{ref1_korea_zeus}.
+
+Concurrently, enterprise procurement is increasingly mediated by agentic artificial intelligence. Industry synthesis in 2026 notes Gartner's projection that 90\% of B2B buying will involve AI agent intermediation by 2028, yet The Hackett Group found that while 49\% of procurement teams piloted AI in 2024, only 4\% achieved scaled operational deployment~\cite{ref3_procurement_mag}. Bridging this gap in academic laboratories requires a domain-grounded agent that respects public property laws and institutional procurement rules.
+
+\subsection{Domain Context and Core Problems}
+In Taiwanese public universities, equipment with unit price $\ge\text{NT\$10,000}$ and useful life $\ge 2$ years is legally classified as \emph{property} (\emph{caichan}), whereas lower-cost or shorter-lived items are classified as \emph{articles} (\emph{wupin})~\cite{ref13_property_reg,ref14_dgbas}. Property assets require formal ledger registration, designated custodians, and adherence to statutory minimum useful lives $L$ before disposal~\cite{ref14_dgbas}. Procurement is further governed by the Government Procurement Act and university-level rules---for example, National Taiwan University (NTU) distinguishes small-value procurement ($\le\text{NT\$150,000}$) from public-announcement procurement ($\ge\text{NT\$1,500,000}$) alongside inter-entity supply contracts~\cite{ref15_ntu_procure}. Laboratory workflows involve three distinct roles with strict authority boundaries: \emph{Members} (borrowing and purchase requests), \emph{Custodians} (import, inventory, and disposal drafting), and the \emph{Principal Investigator (PI)} (formal approvals).
+
+Through field analysis, we identify four concrete operational problems:
+\begin{itemize}
+    \item \textbf{P1 (Information Fragmentation):} Asset ledgers, lending logs, and purchase records reside across spreadsheets, paper forms, and campus portals, leaving queries such as ``which GPU servers are currently available to borrow?'' unanswerable.
+    \item \textbf{P2 (Value Opacity):} Statutory book value reflects only legal depreciation schedules and cannot guide ``repair versus replace'' decisions for aging equipment.
+    \item \textbf{P3 (Buy-Before-Check):} Requests for new workstations or instruments are submitted without mandating an idle-inventory check, causing duplicate purchases.
+    \item \textbf{P4 (Regulatory Barriers):} Researchers frequently overlook monetary thresholds (e.g., NT\$140,000 vs.\ NT\$160,000), required quotation counts, and disposal eligibility rules, resulting in rejected paperwork.
+\end{itemize}
+
+\subsection{Limitations of Existing Approaches and Innovations}
+Existing campus bookkeeping systems lack natural-language querying, market valuation, and procurement support. Commercial procurement platforms (e.g., SAP, Zycus) target enterprise ERPs, omit Taiwanese public-university rules, and are cost-prohibitive for single laboratories. General-purpose LLM chatbots hallucinate statutory numbers, incur a documented ``hallucination tax'' in optimization~\cite{ref4_duan2025}, and suffer low multi-step consistency ($\text{pass}^8 < 25\%$)~\cite{ref6_taubench}. Web shopping agents struggle with multi-attribute filtering and sorting~\cite{ref5_deepshop} and exhibit prompt sensitivity in product entity matching~\cite{ref7_peeters2025}, while prior residual-value models~\cite{ref10_huymajer2025,ref11_reznicek} focus on vehicles, heavy machinery, or consumer electronics rather than sparse-data scientific instruments.
+
+To address these gaps, LabSteward introduces four core innovations (\textbf{C1--C4}):
+\begin{enumerate}
+    \item \textbf{C1 (LLM Orchestrates Only):} Inspired by hybrid LLM--solver architectures~\cite{ref4_duan2025}, the LLM performs intent understanding, clarification, decomposition, and explanation, whereas all numerical calculations and threshold verdicts originate strictly from deterministic tools and a YAML rule engine.
+    \item \textbf{C2 (Inventory-First Lifecycle-to-Procurement Link):} The procurement sub-agent algorithmically mandates checking in-stock and idle assets prior to any web price search, turning ``utilize before acquire'' into an enforceable invariant.
+    \item \textbf{C3 (Dual-Track Residual Valuation):} Every valuation presents both statutory straight-line book value and an empirical market value interval, explicitly flagging \texttt{LOW\_CONFIDENCE} when second-hand instrument data are sparse.
+    \item \textbf{C4 (Traceable Compliance \& Human-in-the-Loop):} Every recommendation cites retrieved regulation clauses or data sources, state-changing actions require human approval, and all committed actions enter an append-only audit log.
+\end{enumerate}
+
+\subsection{Research Questions and Contributions}
+This proposal investigates three research questions:
+\begin{itemize}
+    \item \textbf{RQ1:} How much does delegating numerical and compliance judgments from the LLM to deterministic tools and a rule engine reduce regulation violation rates and improve $\text{pass}^k$ reliability compared with tool-free LLM and RAG-only baselines? (C1, C4)
+    \item \textbf{RQ2:} How effectively does an enforced inventory-first workflow uncover borrowable or transferable idle laboratory assets before external purchasing? (C2)
+    \item \textbf{RQ3:} What is the estimation error of the dual-track market valuation interval relative to listed second-hand prices, and how reliably does the low-confidence flag prevent overconfident advice? (C3)
+\end{itemize}
+
+The main contributions of this work are: (1) an eight-layer, two-sub-agent architecture formalized with OpenSpec into machine-verifiable requirements and scenarios; (2) a configurable Taiwanese university property and procurement regulation knowledge base (\texttt{rules.yaml} + hybrid RAG); (3) a confidence-aware dual-track residual valuation model; (4) a 50-scenario evaluation benchmark incorporating $\text{pass}^k$ stability and compliance violation metrics; and (5) an open-source specification-driven repository enabling reproducible implementation.
+
+\section{Related Work}
+\label{sec:related}
+
+We organize prior work symmetrically across AI technologies and domain knowledge, summarizing nine core studies in Table~\ref{tab:article_summary} and positioning LabSteward in Table~\ref{tab:capability_matrix}.
+
+\subsection{AI Technology}
+\subsubsection{LLM Agents and Tool Calling}
+ReAct interleaves verbal reasoning traces with tool-calling actions, forming the foundation of modern agentic workflows~\cite{ref12_react}. To measure rule compliance under dynamic user interaction, $\tau$-bench evaluates tool-agent-user dialogues in retail and airline domains and introduces $\text{pass}^k$ (requiring all $k$ independent trials to succeed)~\cite{ref6_taubench}. Although GPT-4o achieves roughly 61\% single-run success in $\tau$-retail, its $\text{pass}^8$ drops below 25\%, demonstrating that average success hides severe trial-to-trial instability. Because laboratory accounting errors carry administrative consequences, LabSteward tracks $\text{pass}^4$ and constrains agent actions via explicit state machines.
+
+\subsubsection{Hybrid LLM and Deterministic Solvers}
+Duan et al.~\cite{ref4_duan2025} compare end-to-end LLM decision-making against a hybrid pipeline where the LLM clarifies user parameters and invokes an operations research solver for stochastic inventory control. The hybrid approach reduces total cost by 32.1\%, and supplying GPT-4o with complete ground-truth parameters fails to close the gap---confirming a computational rather than informational bottleneck. LabSteward directly adopts this separation of concerns (C1).
+
+\subsubsection{Agentic RAG and Domain Knowledge Bases}
+Agentic RAG surveys formalize reflection, planning, and iterative verification patterns over static retrieve-then-generate pipelines~\cite{ref8_agentic_rag}. In laboratory materials science, Liu et al.~\cite{ref9_liu2025} construct a lightly structured database from over 3,500 papers and combine vector search, BM25, and numeric filtering, raising first-hit retrieval accuracy from 33.3\% to 56.4\%. Because property and procurement regulations abound in monetary thresholds and years, LabSteward pairs hybrid BM25+vector retrieval with numeric filtering and isolates hard thresholds inside \texttt{rules.yaml} (C4).
+
+\subsubsection{Shopping Agents and Product Entity Matching}
+DeepShop demonstrates that simple web benchmarks overstate agent capability: under multi-attribute constraints, UI filters, and sorting preferences, RAG pipelines fail without live interaction and web agents commit frequent filtering and sorting errors~\cite{ref5_deepshop}. Meanwhile, Peeters et al.~\cite{ref7_peeters2025} show that zero-shot LLMs match or outperform fine-tuned pre-trained language models on half of WDC Products entity-matching splits, yet remain highly sensitive to prompt phrasing. LabSteward therefore implements two-stage entity matching (hard structured-attribute checks followed by LLM adjudication) and requires at least three valid quotations.
+
+\subsection{Domain Know-How}
+\subsubsection{Property Definition, Minimum Useful Life, and Disposal}
+Under Taiwanese public property regulations~\cite{ref13_property_reg,ref14_dgbas}, items costing $\ge\text{NT\$10,000}$ with useful life $\ge 2$ years are governed as property. Critically, the statutory minimum useful life $L$ defines the earliest normal eligibility floor rather than a mandatory retirement age: assets that remain functional past $L$ should continue in service or be transferred, whereas irreparably damaged assets below $L$ require special-case disposal approval and formal valuation/sale procedures~\cite{ref17_disposal_proc}. LabSteward encodes these constraints in a database-enforced lifecycle state machine.
+
+\subsubsection{Procurement Monetary Thresholds and Split Orders}
+Institutional procurement rules route requests by total value---for instance, small-value direct purchases ($\le\text{NT\$150,000}$), inter-entity supply contracts, and public-announcement tenders ($\ge\text{NT\$1,500,000}$)~\cite{ref15_ntu_procure}. Because thresholds vary across universities, LabSteward externalizes thresholds in \texttt{rules.yaml} and detects suspected split orders (e.g., two NT\$80,000 requests with similar specs from the same project crossing the NT\$150,000 boundary).
+
+\subsubsection{Residual Valuation and Depreciation}
+Huymajer et al.~\cite{ref10_huymajer2025} benchmark regression models on heavy construction equipment transactions, showing machine learning outperforms empirical rules when preprocessing is carefully tuned. \v{R}ezn\'{i}\v{c}ek and Krop\'{i}k~\cite{ref11_reznicek} analyze 2,100 second-hand listings and find log-linear models capture electronics depreciation better than linear models, estimating annual drops of roughly 14.4\% for laptops and 28.2\% for smartphones. Furthermore, industry debate in 2025 over GPU useful life (6-year cloud accounting depreciation vs.\ 2--3 year economic obsolescence) underscores how sharply book value diverges from market reality~\cite{ref16_gpu_depreciation}. LabSteward resolves this tension via dual-track valuation (C3).
+
+\subsubsection{Equipment Sharing and Utilization}
+Both the Control Yuan audit~\cite{ref2_controlyuan} and South Korea's 2026 reform~\cite{ref1_korea_zeus} attribute idle research equipment to missing usage tracking, absent maintenance budgets, and lack of post-project reassignment. LabSteward closes this loop by linking lending logs to utilization analytics and enforcing inventory-first checks prior to procurement (C2).
+
+\begin{table*}[t]
+\centering
+\caption{Summary of Representative Related Studies (Nine Core References)}
+\label{tab:article_summary}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}L{0.55cm}L{0.6cm}L{2.0cm}L{2.3cm}L{1.8cm}L{1.7cm}Y L{2.2cm}@{}}
+\toprule
+\textbf{Ref.} & \textbf{Year} & \textbf{Problem} & \textbf{AI Method} & \textbf{Domain} & \textbf{Dataset} & \textbf{Key Findings} & \textbf{Limitation} \\
+\midrule
+\cite{ref12_react} & 2023 & Decoupled reasoning and acting & ReAct interleaved thought-action & General QA \& decision & HotpotQA, FEVER, ALFWorld & Improves interpretability and task success & Not tailored to rule compliance or stability \\
+\cite{ref6_taubench} & 2024 & Rule compliance in tool-user loops & Tool-calling agent; $\text{pass}^k$ metric & Retail \& airline policies & $\tau$-retail, $\tau$-airline & GPT-4o $\sim$61\% retail success, $\text{pass}^8 < 25\%$ & Only two domains; LLM-simulated users \\
+\cite{ref4_duan2025} & 2025 & SME inventory optimization & LLM param extraction + OR solver & Stochastic inventory & Simulated manager & 32.1\% lower cost than end-to-end GPT-4o & Simulated managers rather than real staff \\
+\cite{ref8_agentic_rag} & 2025 & Rigid linear RAG pipelines & Agentic RAG taxonomy & Cross-domain & Literature survey & Maps reflection, planning, tool, multi-agent patterns & Survey paper; no empirical evaluation \\
+\cite{ref9_liu2025} & 2025 & Unstructured lab process texts & Lightly structured DB + hybrid RAG & Materials (BNNS) & 3,500+ papers; 200 queries & First-hit rate 56.4\% vs.\ 33.3\% baseline & Single material domain; closed-source LLM \\
+\cite{ref5_deepshop} & 2025 & Overly simple shopping benchmarks & RAG, Web \& Deep Research agents & E-commerce filtering/sorting & DeepShop & Low success on complex filter/sort queries & Foreign e-commerce only; no procurement law \\
+\cite{ref7_peeters2025} & 2025 & Product entity matching generalization & Zero/few-shot \& fine-tuned LLMs & Product resolution & WDC Products & Zero-shot LLMs beat fine-tuned PLMs on half of splits & High sensitivity to prompt wording \\
+\cite{ref10_huymajer2025} & 2025 & Heavy machinery residual value & Comparative ML regression & Equipment valuation & Used machinery sales & ML outperforms conventional rules; preprocessing key & Single industry; excludes lab instruments \\
+\cite{ref11_reznicek} & n.d. & Asset age vs.\ used market price & Linear/log-linear, Random Forest & Cars, phones, laptops & 2,100 classified listings & Laptops depreciate $\sim$14.4\%/yr; phones $\sim$28.2\%/yr & Asking prices, not closed transactions \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Capability Comparison Matrix Positioning LabSteward Against Prior Work}
+\label{tab:capability_matrix}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}Ycccccccc@{}}
+\toprule
+\textbf{Capability} & \textbf{$\tau$-bench~\cite{ref6_taubench}} & \textbf{Hybrid~\cite{ref4_duan2025}} & \textbf{\shortstack{Domain\\RAG~\cite{ref9_liu2025}}} & \textbf{\shortstack{DeepShop\\\cite{ref5_deepshop}}} & \textbf{\shortstack{Entity\\Match~\cite{ref7_peeters2025}}} & \textbf{\shortstack{Residual\\\cite{ref10_huymajer2025,ref11_reznicek}}} & \textbf{\shortstack{Campus\\ERP}} & \textbf{\shortstack{Lab-\\Steward}} \\
+\midrule
+NL Interface + Tool Calling & \checkmark & \checkmark & \checkmark & \checkmark & -- & -- & -- & \checkmark \\
+Deterministic Calculation over LLM & -- & \checkmark & -- & -- & -- & \checkmark & \checkmark & \checkmark \\
+Reliability Evaluation ($\text{pass}^k$) & \checkmark & -- & -- & -- & -- & -- & -- & \checkmark \\
+Regulation Knowledge \& Rule Check & Partial & -- & -- & -- & -- & -- & Partial & \checkmark \\
+Price Comparison \& Entity Matching & -- & -- & -- & \checkmark & \checkmark & -- & -- & \checkmark \\
+Interval-Aware Residual Valuation & -- & -- & -- & -- & -- & \checkmark & -- & \checkmark \\
+Asset Lifecycle State Machine & -- & -- & -- & -- & -- & -- & \checkmark & \checkmark \\
+Inventory-First Procurement & -- & -- & -- & -- & -- & -- & -- & \checkmark \\
+Human Approval + Audit Log & -- & -- & -- & -- & -- & -- & Partial & \checkmark \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\section{System Architecture and Spec-Driven Design}
+\label{sec:method}
+
+LabSteward follows a strict separation of responsibilities: \emph{the LLM understands and coordinates, deterministic tools compute, the rule engine enforces compliance, and humans approve state changes.} Figure~\ref{fig:arch} depicts the eight-layer architecture.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    node distance=0.20cm,
+    layer/.style={draw, rounded corners=2pt, text width=0.90\linewidth, minimum height=0.48cm, align=center, font=\scriptsize, fill=blue!4, inner sep=3pt},
+    sub/.style={draw, rounded corners=2pt, text width=0.42\linewidth, minimum height=0.58cm, align=center, font=\scriptsize, fill=green!6, inner sep=3pt},
+    arr/.style={-{Stealth[length=2mm]}, thick}
+]
+\node[layer] (L1) {\textbf{1. Users \& RBAC:} Member $\mid$ Custodian $\mid$ PI};
+\node[layer, below=of L1] (L2) {\textbf{2. Multimodal Input:} Natural Language, Invoice/Quote PDF, Asset Tag (Streamlit)};
+\node[layer, below=of L2] (L3) {\textbf{3. Planner \& Reasoning Agent:} ReAct + Tool Calling, Clarification ($T_{\max}=3$)};
+
+\node[sub, anchor=north west, yshift=-0.28cm] (M) at (L3.south west) {\textbf{Management Agent (M1--M4)}\\Import, Lend, Value, Dispose};
+\node[sub, anchor=north east, yshift=-0.28cm] (P) at (L3.south east) {\textbf{Procurement Agent (P1--P4)}\\Specs, Inventory, Quotes, List};
+
+\node[layer, below=1.22cm of L3] (L4) {\textbf{4. Data Acquisition:} SQLite Ledger, Lending Log, DGBAS Table, E-Commerce/Used Listings};
+\node[layer, below=of L4] (L5) {\textbf{5. Analytics Engine:} Utilization, Dual-Track Valuation, Entity Match, TCO};
+\node[layer, below=of L5] (L6) {\textbf{6. Domain Knowledge:} Hybrid RAG (BM25 + Vector + Numeric Filter) \& \texttt{rules.yaml}};
+\node[layer, below=of L6] (L7) {\textbf{7. Decision \& Guardrail:} Evidence Citation, Uncertainty Check, Human Approval};
+\node[layer, below=of L7] (L8) {\textbf{8. Output \& Audit:} Word/Excel Purchase \& Disposal Drafts, Append-Only Audit Log};
+
+\draw[arr] (L1) -- (L2);
+\draw[arr] (L2) -- (L3);
+\draw[arr] (L3.south -| M.north) -- (M.north);
+\draw[arr] (L3.south -| P.north) -- (P.north);
+\draw[arr] (M.south) -- (L4.north -| M.south);
+\draw[arr] (P.south) -- (L4.north -| P.south);
+\draw[arr] (L4) -- (L5);
+\draw[arr] (L5) -- (L6);
+\draw[arr] (L6) -- (L7);
+\draw[arr] (L7) -- (L8);
+\end{tikzpicture}
+\caption{Eight-layer architecture of LabSteward separating LLM coordination from deterministic computation, rule enforcement, and human approval.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Spec-Driven Development via OpenSpec}
+Rather than treating design prose as informal documentation, we formalize all system behaviors using OpenSpec (\texttt{spec-driven} schema) across four staged change proposals: \texttt{add-agent-core}, \texttt{add-asset-management}, \texttt{add-procurement}, and \texttt{add-evaluation-harness}. Together they define six capability specifications (\texttt{agent-orchestration}, \texttt{compliance-guardrail}, \texttt{asset-management}, \texttt{residual-valuation}, \texttt{procurement}, and \texttt{evaluation}). Every requirement uses normative \texttt{SHALL}/\texttt{MUST} constraints paired with testable \texttt{WHEN}/\texttt{THEN} scenarios that map directly to evaluation tasks.
+
+\subsection{Agent Core and Compliance Guardrail}
+The Planner (\texttt{add-agent-core}) classifies user requests into six intents (\texttt{IMPORT}, \texttt{LEND}, \texttt{VALUE}, \texttt{DISPOSE}, \texttt{PROCURE}, \texttt{QUERY}) and extracts structured parameters. If required fields are missing, it enters a bounded clarification loop up to $T_{\max}=3$ turns before returning a partial \texttt{NEED\_INFO} status without invoking state-changing tools. Role-based access control (RBAC) enforces least privilege: Members may query, lend, and initiate purchases; Custodians may import assets, manage inventory, and draft disposals; only the PI may approve procurement or disposal commits, with unauthorized attempts logged and denied (\texttt{Deny("permission")}).
+
+To prevent prompt injection or LLM hallucination from altering compliance outcomes, the Guardrail layer reads all monetary thresholds, property definitions, and minimum useful lives $L$ from a versioned \texttt{knowledge/rules.yaml} file. Any recommendation lacking retrieved regulation or source evidence is tagged \texttt{LOW\_EVIDENCE} and routed to human review. All committed writes append an immutable record containing query, result, cited evidence, \texttt{rules.yaml} version, decision, approver, and timestamp.
+
+\subsection{Asset Lifecycle Management and Dual-Track Valuation}
+The Management Agent (\texttt{add-asset-management}) covers four capabilities (\texttt{M1}--\texttt{M4}):
+\begin{itemize}
+    \item \textbf{M1 (Asset Import):} Extracts item name, specification, price, date, and vendor from invoices/quotations, flags low-confidence fields for Custodian confirmation, and classifies property vs.\ article via \texttt{rules.yaml}.
+    \item \textbf{M2 (Lending \& Departure Check):} Checks schedule overlaps before booking, triggers due-date reminders, computes utilization rates, and generates transfer/return tasks when a custodian graduates or leaves.
+    \item \textbf{M4 (Lifecycle \& Disposal):} Enforces a five-state machine (\texttt{IN\_STOCK} $\rightarrow$ \texttt{LENT} $\rightarrow$ \texttt{MAINTENANCE} $\rightarrow$ \texttt{PENDING\_DISPOSAL} $\rightarrow$ \texttt{DISPOSED}) at the database layer. Ordinary disposal is blocked for working assets even past $L$, while broken assets under $L$ require special-case human approval.
+\end{itemize}
+
+For \textbf{M3 (Dual-Track Residual Valuation)}, LabSteward outputs both statutory book value and an empirical market interval:
+\begin{equation}
+V_{\text{book}}(t) = C \cdot \max\left(0,\, 1 - \frac{t}{L}\right)
+\label{eq:book}
+\end{equation}
+\begin{equation}
+V_{\text{mkt}}(t) = C \cdot (1 - d)^t \cdot q
+\label{eq:mkt}
+\end{equation}
+where $C$ is acquisition cost, $t$ is asset age in years, $L$ is statutory minimum useful life, $d$ is the category annual depreciation rate estimated via log-linear regression on used listings~\cite{ref11_reznicek}, and $q$ is a condition multiplier (working, minor defect, faulty). When at least $N_{\min}$ comparable listings exist, LabSteward upgrades market prediction to Gradient Boosting with an 80\% bootstrap interval; otherwise it falls back to~\eqref{eq:mkt} and tags \texttt{LOW\_CONFIDENCE}. Recommendations are returned as structured options (\texttt{KEEP\_USING}, \texttt{REPAIR\_OR\_KEEP}, \texttt{TRANSFER\_OR\_SHARE}, or \texttt{DISPOSE}), recommending disposal only when an asset is non-functional and repair cost exceeds the market interval upper bound.
+
+\subsection{Inventory-First Procurement Agent}
+The Procurement Agent (\texttt{add-procurement}) executes \texttt{P1}--\texttt{P4} as a constrained pipeline (Algorithm~\ref{alg:procure}):
+\begin{enumerate}
+    \item \textbf{P1 (Spec Normalization):} Normalizes purpose, hardware/instrument specifications, quantity, budget, and deadline.
+    \item \textbf{P2 (Mandatory Inventory Check):} Executes \texttt{query\_inventory()} against in-stock and idle assets first; if a match is found, it recommends borrowing or internal transfer and terminates without web search.
+    \item \textbf{P3 (Two-Stage Matching \& Quote Collection):} Searches e-commerce and inter-entity supply contracts, filtering offers through hard structured-field equality (e.g., model, memory capacity) followed by LLM matching. At least three deduplicated valid quotes are required (relaxing search up to $K_{\max}$ times, else returning \texttt{NEED\_MANUAL\_QUOTES}). Quotes substantially below the median are flagged as abnormal and withheld from top rank pending human verification.
+    \item \textbf{P4 (Routing \& Split-Order Detection):} Ranks offers by Total Cost of Ownership (TCO: price, warranty, shipping, lead time), routes procurement according to \texttt{rules.yaml}, checks budget gaps, detects suspected split orders across recent project requests, and exports traceable Word/Excel purchase lists.
+\end{enumerate}
+
+\begin{algorithm}[t]
+\caption{Inventory-First Procurement Workflow (P1--P4)}
+\label{alg:procure}
+\scriptsize
+\begin{algorithmic}[1]
+\Require User request $u$, role $r$, rule config $R$, max relaxations $K_{\max}$
+\Ensure Purchase list $P$ or internal transfer/manual-quote action
+\State $S \gets \text{NormalizeSpec}(u)$ \Comment{P1: Clarify up to $T_{\max}$ turns if incomplete}
+\State $I \gets \text{QueryInventory}(S)$ \Comment{P2: Mandatory before web search}
+\If{$I \neq \emptyset$}
+    \State \Return $\text{RecommendBorrowOrTransfer}(I, \text{cite}=\text{ledger})$
+\EndIf
+\State $Q \gets \emptyset,\; k \gets 0$
+\While{$|Q| < 3$ \textbf{and} $k \le K_{\max}$} \Comment{P3: At least 3 valid quotes}
+    \State $Q_{\text{raw}} \gets \text{WebSearch}(S, \text{relax}=k)$
+    \State $Q \gets \text{Deduplicate}(\text{TwoStageEntityMatch}(Q_{\text{raw}}, S))$
+    \State $k \gets k + 1$
+\EndWhile
+\If{$|Q| < 3$}
+    \State \Return $\text{RouteToHuman}(\text{NEED\_MANUAL\_QUOTES}, Q)$
+\EndIf
+\State $Q \gets \text{FlagAbnormalLowPrices}(Q)$
+\State $\text{route} \gets \text{RuleEngineRoute}(\text{TotalAmount}(Q), R)$ \Comment{P4}
+\State $\text{splitFlag} \gets \text{DetectSplitOrder}(S, \text{history}, R)$
+\State $P \gets \text{BuildTCORankedList}(Q, \text{route}, \text{splitFlag}, \text{budget})$
+\State \Return $\text{HumanApprovalGate}(P, r)$ \Comment{Append-only audit on commit}
+\end{algorithmic}
+\end{algorithm}
+
+\section{Evaluation Plan and Expected Outcomes}
+\label{sec:eval}
+
+\textbf{Proposal-Stage Notice:} In accordance with our \texttt{evaluation} specification (Honest Reporting), no experiments have been executed yet; all targets below represent expected outcomes rather than measured results.
+
+\subsection{Dataset, Baselines, and Metrics}
+We will construct an annotated test suite (\texttt{eval/tasks.jsonl}) of approximately 50 de-identified laboratory scenarios (25 management, 25 procurement) covering every OpenSpec \texttt{WHEN}/\texttt{THEN} scenario, using de-identified laboratory ledgers supplemented with synthetic listings and edge cases. LabSteward will be compared on identical tasks against three baselines:
+\begin{itemize}
+    \item \textbf{B1 (Manual Excel Workflow):} Human spreadsheet lookup and manual regulatory checking.
+    \item \textbf{B2 (Tool-Free Single LLM):} End-to-end LLM response without deterministic tools or \texttt{rules.yaml}.
+    \item \textbf{B3 (RAG-Only QA):} Retrieval-augmented generation over regulation texts without rule engine or state machine.
+\end{itemize}
+
+Evaluation metrics span correctness, consistency, and usability: task success rate, $\text{pass}^k$ stability ($k=4$), regulation violation rate, invoice extraction F1, residual value MAPE and 80\% interval coverage, price gap to human-found lowest offer, entity-matching precision, task completion time, and System Usability Scale (SUS) across 5--8 laboratory members. Table~\ref{tab:roadmap} outlines the 10-week OpenSpec execution roadmap.
+
+\begin{table*}[t]
+\centering
+\caption{OpenSpec Implementation Roadmap and Module Traceability}
+\label{tab:roadmap}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}L{1.2cm}L{3.6cm}Y L{4.5cm}@{}}
+\toprule
+\textbf{Weeks} & \textbf{OpenSpec Change} & \textbf{Capabilities} & \textbf{Target Modules} \\
+\midrule
+W1--W2 & \texttt{add-agent-core} & \texttt{agent-orchestration}, \texttt{compliance-guardrail} & \texttt{planner.py}, \texttt{guardrail.py}, \texttt{audit.py} \\
+W3--W6 & \texttt{add-asset-management} & \texttt{asset-management}, \texttt{residual-valuation} & \texttt{management\_agent.py}, \texttt{valuation.py} \\
+W7--W8 & \texttt{add-procurement} & \texttt{procurement} & \texttt{procurement\_agent.py}, \texttt{web\_search.py} \\
+W9--W10 & \texttt{add-evaluation-harness} & \texttt{evaluation} & \texttt{tasks.jsonl}, \texttt{run\_eval.py}, \texttt{metrics.py} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Expected Outcomes}
+\begin{enumerate}
+    \item \textbf{Lower Regulatory Violations:} Because monetary thresholds, property classifications, and disposal rules are decided by \texttt{rules.yaml} rather than LLM generation, LabSteward is expected to achieve a substantially lower regulation violation rate and higher $\text{pass}^4$ consistency than B2 and B3.
+    \item \textbf{Reduced Duplicate Purchases:} Enforcing \texttt{query\_inventory()} before external search is expected to surface borrowable or transferable idle equipment and reduce avoidable duplicate spending.
+    \item \textbf{Calibrated Valuation Advice:} Dual-track outputs are expected to clarify divergences between accounting book value and market value while honestly flagging sparse-data categories via \texttt{LOW\_CONFIDENCE}.
+    \item \textbf{Reduced Paperwork Overhead:} Automated generation of citation-backed Word/Excel drafts is expected to shorten preparation time and reduce administrative rejections relative to B1.
+\end{enumerate}
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+Several limitations remain at the proposal stage. First, specialized laboratory instruments lack liquid second-hand transaction markets, requiring reliance on asking prices and conservative low-confidence warnings. Second, institutional procurement rules differ across universities, requiring local configuration and validation of \texttt{rules.yaml}. Third, a 50-scenario benchmark limits statistical power when interpreting $\text{pass}^4$ differences. Finally, legal accountability for autonomous agent errors remains an open governance issue, which LabSteward mitigates by gating every state-changing action behind mandatory human approval and immutable audit logging.
+
+In conclusion, LabSteward bridges the gap between laboratory asset lifecycle management and public procurement compliance by combining LLM coordination with deterministic tools, configurable rules, dual-track valuation, and OpenSpec-verified requirements.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
